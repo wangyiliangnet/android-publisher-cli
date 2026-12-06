@@ -52,31 +52,6 @@ def bot_commit(git, message, *, name=BOT_NAME, email=BOT_EMAIL):
     git("commit", "--allow-empty", "--cleanup=verbatim", "-m", message, env={**os.environ, "GIT_AUTHOR_NAME": name, "GIT_AUTHOR_EMAIL": email, "GIT_COMMITTER_NAME": "GitHub", "GIT_COMMITTER_EMAIL": "noreply@github.com"})
 
 
-def pr_merge_checkout(root, git, *, message="Merge synthetic PR", author_name="Fixture",
-                      committer_name="GitHub", head_email="123+fixture@users.noreply.github.com",
-                      topic_text="Synthetic change from the PR.\n"):
-    personal_email = "person" + "@" + "private" + ".com"
-    git("switch", "-c", "topic")
-    (root / "topic.md").write_text(topic_text)
-    git("add", "topic.md")
-    git("commit", "-m", "Synthetic PR head", env={**os.environ, "GIT_AUTHOR_EMAIL": head_email})
-    git("checkout", "--detach", "main")
-    git("merge", "--no-ff", "-m", message, "topic", env={
-        **os.environ,
-        "GIT_AUTHOR_NAME": author_name,
-        "GIT_AUTHOR_EMAIL": personal_email,
-        "GIT_COMMITTER_NAME": committer_name,
-        "GIT_COMMITTER_EMAIL": "noreply@github.com",
-    })
-    git("update-ref", "refs/remotes/pull/32/merge", "HEAD")
-    return {
-        "GITHUB_ACTIONS": "true",
-        "GITHUB_EVENT_NAME": "pull_request",
-        "GITHUB_REF": "refs/pull/32/merge",
-        "GITHUB_SHA": gate.git_output(root, "rev-parse", "HEAD").decode().strip(),
-    }
-
-
 class PrivacyGateTest(unittest.TestCase):
     def test_reserved_examples_and_url_userinfo_fixture(self):
         self.assertEqual(gate.file_issues(Path("fixture.go"), b"synthetic@example.invalid /Users/example/project https://token@api.open.oppomobile.com"), [])
@@ -90,12 +65,15 @@ class PrivacyGateTest(unittest.TestCase):
     def test_author_and_committer_email_policy(self):
         author = "123+fixture@users.noreply.github.com"
         bot = "123+dependabot[bot]@users.noreply.github.com"
+        personal_email = "person" + "@" + "private" + ".com"
         self.assertTrue(gate.valid_metadata(author, "noreply@github.com", committer_name="GitHub"))
+        self.assertTrue(gate.valid_metadata(personal_email, "noreply@github.com", committer_name="GitHub"))
         self.assertTrue(gate.valid_metadata(bot, bot))
         self.assertFalse(gate.valid_metadata("noreply@github.com", author))
         self.assertTrue(gate.valid_metadata("noreply@github.com", "noreply@github.com", "GitHub", "GitHub"))
         self.assertFalse(gate.valid_metadata(author, "noreply@github.com", committer_name="Fixture"))
         self.assertFalse(gate.valid_metadata(author, "person" + "@" + "github.com"))
+        self.assertFalse(gate.valid_metadata("malformed", author))
         self.assertEqual(gate.file_issues(Path("doc.md"), b"noreply@github.com"), [])
 
     def test_deleted_personal_text_is_still_rejected_in_history(self):
@@ -159,70 +137,47 @@ class PrivacyGateTest(unittest.TestCase):
             _, issues = gate.metadata_records(root)
             self.assertTrue(any("tagger must" in category for _, category in issues))
 
-    def test_pr_merge_author_email_is_ignored_only_at_the_actions_merge_checkout(self):
-        with fixture_repository() as (root, git):
-            actions = pr_merge_checkout(root, git)
-            record = "Git commit " + actions["GITHUB_SHA"]
-            author_email_issue = (record, "non-example personal email")
-            identity_issue = (record, "use GitHub noreply or the exact GitHub system identity")
-            with mock.patch.dict(os.environ, actions):
-                records, issues = gate.metadata_records(root)
-                self.assertEqual(issues, [])
-                self.assertIn((record, gate.git_output(root, "cat-file", "commit", "HEAD")), records)
-                self.assertTrue((root / "topic.md").is_file())
-            for override in [
-                {"GITHUB_ACTIONS": "false"},
-                {"GITHUB_EVENT_NAME": "push"},
-                {"GITHUB_REF": "refs/heads/main"},
-                {"GITHUB_REF": "refs/pull/33/merge"},
-                {"GITHUB_SHA": "0" * 40},
-            ]:
-                with self.subTest(override=override), mock.patch.dict(os.environ, {**actions, **override}):
-                    _, issues = gate.metadata_records(root)
-                    self.assertIn(author_email_issue, issues)
-                    self.assertIn(identity_issue, issues)
-            with mock.patch.dict(os.environ, actions):
-                for ref in ("refs/remotes/origin/ordinary", "refs/tags/v1.0.0"):
-                    with self.subTest(ref=ref):
-                        git("update-ref", ref, "HEAD")
-                        _, issues = gate.metadata_records(root)
-                        self.assertIn(author_email_issue, issues)
-                        self.assertIn(identity_issue, issues)
-                        git("update-ref", "-d", ref)
-                git("checkout", "topic")
-                _, issues = gate.metadata_records(root)
-                self.assertIn(author_email_issue, issues)
-                self.assertIn(identity_issue, issues)
-
-    def test_pr_merge_keeps_scanning_names_messages_parents_and_source(self):
+    def test_public_branch_allows_personal_author_email_and_retains_raw_metadata(self):
         email = "person" + "@" + "private" + ".com"
-        for label, options in [
-            ("author name", {"author_name": email}),
-            ("commit message", {"message": email}),
-            ("parent", {"head_email": email}),
-            ("committer identity", {"committer_name": "Fixture"}),
-            ("source", {"topic_text": email + "\n"}),
+        with fixture_repository() as (root, git):
+            git("-c", "user.name=GitHub", "-c", "user.email=noreply@github.com",
+                "commit", "--allow-empty", "--author", f"Fixture <{email}>", "-m", "Synthetic squash commit")
+            raw = gate.git_output(root, "cat-file", "commit", "main")
+            self.assertIn(email.encode(), raw)
+            records, issues = gate.metadata_records(root)
+            self.assertEqual(issues, [])
+            self.assertTrue(any(data == raw for _, data in records))
+
+    def test_personal_author_email_does_not_exempt_other_metadata_or_source(self):
+        email = "person" + "@" + "private" + ".com"
+        for label, env, message in [
+            ("author name", {"GIT_AUTHOR_NAME": email}, "Public message"),
+            ("committer name", {"GIT_COMMITTER_NAME": email}, "Public message"),
+            ("committer email", {"GIT_COMMITTER_EMAIL": email}, "Public message"),
+            ("commit message", {}, email),
+            ("source", {}, "Public message"),
         ]:
             with self.subTest(label=label), fixture_repository() as (root, git):
-                actions = pr_merge_checkout(root, git, **options)
-                with mock.patch.dict(os.environ, actions):
-                    result, output = invoke_gate(root)
+                if label == "source":
+                    (root / "README.md").write_text(email + "\n")
+                    git("add", "README.md")
+                git("commit", "--allow-empty", "-m", message,
+                    env={**os.environ, "GIT_AUTHOR_EMAIL": email, **env})
+                result, output = invoke_gate(root)
                 self.assertEqual(result, 1)
                 self.assertIn("non-example personal email", output)
                 self.assertNotIn(email, output)
-                if label == "parent":
-                    self.assertNotIn(actions["GITHUB_SHA"], output)
-                if label == "committer identity":
-                    self.assertIn("use GitHub noreply or the exact GitHub system identity", output)
+                if label == "committer email":
+                    self.assertIn("committer must use GitHub noreply", output)
 
-    @unittest.skipUnless(shutil.which("gitleaks"), "Pinned Gitleaks is required for the PR merge fixture")
-    def test_pr_merge_passes_full_gate_and_still_scans_its_message_for_secrets(self):
-        secret = hashlib.sha256(b"synthetic-pr-merge-credential").hexdigest()
-        for message, expected in [("Merge synthetic PR", 0), ("api_key=" + secret, 1)]:
+    @unittest.skipUnless(shutil.which("gitleaks"), "Pinned Gitleaks is required for the author email fixture")
+    def test_personal_author_email_passes_full_gate_and_does_not_exempt_secrets(self):
+        email = "person" + "@" + "private" + ".com"
+        secret = hashlib.sha256(b"synthetic-commit-author-email-credential").hexdigest()
+        for message, expected in [("Synthetic squash commit", 0), ("api_key=" + secret, 1)]:
             with self.subTest(expected=expected), fixture_repository() as (root, git):
-                actions = pr_merge_checkout(root, git, message=message)
-                with mock.patch.dict(os.environ, actions):
-                    result, output = invoke_gate(root)
+                git("commit", "--allow-empty", "--author", f"Fixture <{email}>", "-m", message)
+                result, output = invoke_gate(root)
                 self.assertEqual(result, expected, output)
                 if expected:
                     self.assertIn("Gitleaks rejected Git metadata", output)

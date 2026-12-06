@@ -45,6 +45,8 @@ PUBLISHER_REQUIRE_ANDROID_TESTS=1 npm run check
 
 [check.yml](.github/workflows/check.yml) 会检查公开源码、工作流、TypeScript 和测试，并安装实际 npm 包验证入口。CI 只使用临时身份与合成材料。
 
+公开源码检查允许 Git 提交的作者使用个人邮箱。作者邮箱会随提交记录公开。提交者和标签签署者仍须使用 GitHub noreply 或 GitHub 系统身份。CI 也会检查提交说明和源码中的个人邮箱，以及提交元数据和源码中的凭据。
+
 商店协议由本仓库独立实现，复用第三方代码前须核对许可证。真实账号、APK、私钥、Cookie、带签名的上传地址和原始响应不能进入 Git、issue 或构建产物。示例使用 `com.example.app`、`example.invalid` 等虚构资料。
 
 发布本工具的新版本，按 [CLI 发版流程](docs/npm-release.md)创建版本 PR 和 GitHub Release。代码测试、PR、打包或 CLI 发版均不构成 Android 应用提审授权。
