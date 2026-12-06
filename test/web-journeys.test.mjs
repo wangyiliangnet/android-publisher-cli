@@ -62,6 +62,14 @@ function model(initial = 'ready') {
     }
     if (action === 'releases.get') { if (payload.refresh) (state.refreshInputs ||= []).push(clone(payload)); const release = get(payload.release_id); assert.ok(release); if (payload.refresh && state.queryOffline) for (const row of release.targets) row.query_status = 'failed'; return { release: summary(release), errors: payload.refresh && state.queryOffline ? { huawei: 'network unavailable' } : {} }; }
     if (action === 'releases.reconcile') return { release: summary(get(payload.release_id)), errors: { tencent: 'still unknown' } };
+    if (action === 'releases.confirm-not-applied') {
+      const release = get(payload.release_id), row = release.targets.find(target => target.channel === payload.channel);
+      assert.equal(payload.operation_id, row.recovery[0].operation_id);
+      assert.equal(payload.source, 'Synthetic developer console');
+      row.recovery_required = false; row.recovery = []; row.execution_phase = 'preflighted';
+      row.last_operation.effect = 'confirmed_not_applied'; row.confirmation_source = payload.source;
+      summary(release); return { release };
+    }
     if (action === 'releases.manual') { const release = get(payload.release_id), record = { ...payload, recorded_at: now() }; release.manual_observations.push(record); release.targets.find(row => row.channel === payload.channel).manual_observations.push(record); return { release: summary(release) }; }
     if (action === 'doctor' || action === 'doctor.repair') return { ready: true, version: 'test', checks: [] };
     if (action === 'protocols') return { channels: [] };
@@ -177,6 +185,38 @@ test('Web publish drafts survive navigation and recheck materials before one sub
   assert.equal(fs.existsSync(path.join(root, 'web-drafts', 'release', 'reader.json')), false);
   assert.equal(state.submitInputs.length, 1);
   await page.getByText(/材料检查记录/).waitFor();
+  assert.deepEqual(errors, []);
+});
+
+test('Web shows per-step outcomes and requires backend confirmation before retrying one unresolved step', options, async t => {
+  const { state, web, page, errors, summary } = await fixture(t);
+  const release = summary({ batch_id: 'release-recovery', project_id: 'reader', package_name: 'com.example.reader',
+    version_name: '2.0', version_code: '200', release_notes: 'Synthetic recovery notes', release_policy: 'after_approval',
+    created_at: now(), has_writes: true, can_edit: false, manual_observations: [], targets: [{
+      channel: 'tencent', account: 'tencent-main', app_id: '10002', client_id: '10003',
+      artifact: { path: '/tmp/frozen.apk', filename: 'frozen.apk', sha256: 'b'.repeat(64), signer_sha256: 'c'.repeat(64), size: 100 },
+      execution_phase: 'unknown', execution_attempted: true, review_state: 'unknown', availability_state: 'unknown',
+      query_status: 'failed', last_success_at: '', recovery_required: true,
+      recovery: [{ kind: 'business_write', effect: 'unknown', operation_id: 'operation-unresolved', step: 'submit', batch_id: 'release-recovery' }],
+      operation_history: [
+        { step: 'upload', attempt: 1, effect: 'confirmed_applied', started_at: now() },
+        { step: 'submit', attempt: 1, effect: 'unknown', started_at: now() },
+      ], last_operation: { step: 'submit', effect: 'unknown', created_at: now() },
+      query_support: { review: true, availability: true }, manual_observations: [],
+    }] });
+  state.releases.push(release);
+  await page.goto(web.url + '/#/release/' + release.batch_id);
+  await page.getByText('上传安装包：成功', { exact: true }).waitFor();
+  await page.getByText('提交审核：结果待确认', { exact: true }).waitFor();
+  await page.getByRole('button', { name: '到后台核对并重试此步骤', exact: true }).first().click();
+  await page.getByText(/仅在确认商店后台没有收到这一步后继续。/).waitFor();
+  await page.getByLabel('核对来源').fill('Synthetic developer console');
+  await page.getByLabel('我已在商店后台确认这一步未受理').check();
+  await page.getByRole('button', { name: '确认未受理并继续重试', exact: true }).click();
+  await page.getByRole('button', { name: '确认重试上述商店', exact: true }).waitFor();
+  assert.equal(state.preflightInputs.at(-1).channels.length, 1);
+  assert.equal(state.preflightInputs.at(-1).channels[0], 'tencent');
+  assert.equal(state.submitInputs.length, 0);
   assert.deepEqual(errors, []);
 });
 
@@ -302,7 +342,7 @@ test('Web separates an unknown submission from manual review and keeps unknown m
   assert.equal(release.targets[1].recovery_required, true);
   assert.equal(release.targets[1].execution_phase, 'unknown');
   assert.equal(await page.getByRole('button', { name: '重试应用宝', exact: true }).count(), 0);
-  await page.getByRole('button', { name: '核对提交结果', exact: true }).click();
+  await page.getByRole('button', { name: '继续查看查询结果', exact: true }).click();
   await page.getByText(/仍有提交结果待确认/).waitFor();
   release.targets[1].execution_phase = 'submitted'; release.targets[1].recovery_required = false; summary(release);
   await page.reload();

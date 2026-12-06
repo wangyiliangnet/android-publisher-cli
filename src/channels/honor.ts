@@ -11,6 +11,10 @@ export class HonorAdapter extends BaseAdapter {
   readonly channel = 'honor' as const;
   readonly steps = ['authorize', 'upload', 'bind', 'metadata', 'submit'] as const;
 
+  repeatStep(step: string): boolean {
+    return step === 'authorize' && !this.store.hasUsableMaterial(this.store.latestOperation(this.batch.batch_id, this.channel, step)!);
+  }
+
   private async call(path: string, method: 'GET' | 'POST', kind: 'read' | 'write', value?: unknown, operationId?: string): Promise<Record<string, unknown>> {
     const token = await bearer('honor', this.target.account, this.target.client_id ?? '', this.secrets, this.store, this.http);
     const response = await this.http.json(path, method, kind, value, operationId, { Authorization: `Bearer ${token}` });

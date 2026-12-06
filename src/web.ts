@@ -18,7 +18,7 @@ export interface WebBackend {
 }
 
 const actions = new Set(['apps.list', 'apps.save', 'apps.check', 'releases.list', 'releases.prepare',
-  'releases.preflight', 'releases.review', 'releases.submit', 'releases.get', 'releases.manual', 'releases.reconcile',
+  'releases.preflight', 'releases.review', 'releases.submit', 'releases.get', 'releases.manual', 'releases.reconcile', 'releases.confirm-not-applied',
   'accounts.list', 'accounts.save', 'accounts.update', 'accounts.forget', 'accounts.remove', 'doctor', 'doctor.repair', 'protocols',
   'drafts.get', 'drafts.save', 'drafts.clear', 'jobs.start', 'jobs.get', 'jobs.list']);
 const maxUpload = 1024 * 1024 * 1024;

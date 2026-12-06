@@ -16,6 +16,7 @@ export interface ChannelAdapter {
   readonly steps: readonly string[];
   preflight(): Promise<Preflight>;
   waitBeforeStep?(step: string): Promise<void>;
+  repeatStep?(step: string): boolean;
   execute(step: string, operationId: string): Promise<StepReceipt>;
   observe(remoteRef: string): Promise<Observation>;
   reconcile(operation: OperationRow): Promise<ReconcileResult>;

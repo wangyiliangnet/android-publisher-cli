@@ -121,8 +121,12 @@ export class PublisherApplication {
       const last = operations.at(-1);
       const recovery = (row.recovery as Array<Record<string, unknown>>).map(issue => ({ ...issue,
         next_action: `android-release status ${batch.project_id} --release ${String(issue.batch_id ?? id)}` }));
+      const operationHistory = operations.map(operation => ({ step: operation.step, attempt: operation.attempt,
+        effect: operation.effect, started_at: operation.started_at, ...(operation.completed_at ? { completed_at: operation.completed_at } : {}),
+        ...(operation.remote_ref ? { remote_ref: operation.remote_ref } : {}),
+        ...(this.store.recoveryConfirmation(operation.id) ? { recovery_confirmation: this.store.recoveryConfirmation(operation.id) } : {}) }));
       return { ...row, recovery, account: frozen.account, app_id: frozen.app_id, artifact: frozen.artifact,
-        execution_attempted: operations.length > 0,
+        execution_attempted: operations.length > 0, operation_history: operationHistory,
         ...(last ? { last_operation: { step: last.step, effect: last.effect, created_at: last.started_at } } : {}),
         manual_observations: this.store.manualObservations(id, frozen.channel) };
     });
@@ -431,6 +435,13 @@ export class PublisherApplication {
     const result = await reconcile(this.store, id, this.source(batch.targets), channels ?? this.selection(id), this.fetcher);
     return { release: this.release(id), errors: result.errors as Record<string, string> };
   }
+  confirmOperationNotApplied(id: string, channel: Channel, operationId: string, source: string): ReleaseView {
+    const target = this.release(id).targets.find(row => row.channel === channel);
+    if (!target || !Array.isArray(target.recovery) || !target.recovery.some(issue => issue.operation_id === operationId))
+      throw new Error('指定的提交步骤已不处于待核对状态');
+    this.store.confirmNotApplied(id, channel, operationId, source);
+    return this.release(id);
+  }
   recordManual(id: string, input: Pick<ManualObservation, 'channel' | 'source' | 'observed_at'> & Partial<Pick<ManualObservation, 'review_state' | 'availability_state' | 'note'>>): ReleaseView {
     this.store.recordManual(id, { ...input, review_state: input.review_state ?? 'unknown',
       availability_state: input.availability_state ?? 'unknown', note: input.note ?? '' });
@@ -457,6 +468,10 @@ export class PublisherApplication {
       case 'releases.submit': return this.submitRelease(text('release_id'), text('approval_plan'), p.attempt_only === true);
       case 'releases.get': return this.getRelease(text('release_id'), p.refresh === true);
       case 'releases.reconcile': return this.reconcileRelease(text('release_id'), channels());
+      case 'releases.confirm-not-applied': {
+        if (p.confirmed !== true || !isChannel(p.channel)) throw new Error('请先确认商店后台未受理此步骤');
+        return { release: this.confirmOperationNotApplied(text('release_id'), p.channel, text('operation_id'), text('source')) };
+      }
       case 'releases.manual': return { release: this.recordManual(text('release_id'), {
         channel: text('channel') as Channel, source: text('source'), observed_at: text('observed_at'),
         review_state: (p.review_state ?? 'unknown') as ManualObservation['review_state'],

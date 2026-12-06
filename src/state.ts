@@ -47,6 +47,11 @@ export interface OperationRow {
   started_at: string;
   completed_at: string;
 }
+export interface RecoveryConfirmation {
+  operation_id: string;
+  source: string;
+  confirmed_at: string;
+}
 export interface Observation {
   review: Review;
   availability: Availability;
@@ -142,6 +147,9 @@ export class Store {
     this.db.exec(`CREATE TABLE IF NOT EXISTS manual_observations (
       id INTEGER PRIMARY KEY, batch_id TEXT NOT NULL, channel TEXT NOT NULL, document TEXT NOT NULL,
       FOREIGN KEY(batch_id, channel) REFERENCES targets(batch_id, channel)
+    )`);
+    this.db.exec(`CREATE TABLE IF NOT EXISTS recovery_confirmations (
+      operation_id TEXT PRIMARY KEY REFERENCES operations(id), source TEXT NOT NULL, confirmed_at TEXT NOT NULL
     )`);
   }
 
@@ -294,13 +302,14 @@ export class Store {
   }
 
   // The committed intent must exist before any business HTTP request is sent.
-  beginOperation(id: string, channel: Channel, step: string, requestDigest: string): OperationRow {
+  beginOperation(id: string, channel: Channel, step: string, requestDigest: string, repeatApplied = false): OperationRow {
     return this.tx(() => {
       const target = this.target(id, channel);
       if (!target.preflight_digest) throw new Error('preflight is required before a write');
       this.assertScopeAvailable(target.scope, id, channel);
       const prior = this.latestOperation(id, channel, step);
-      if (prior && prior.effect !== 'confirmed_not_applied') throw new Error(`step ${step} is already attempted; reconcile before continuing`);
+      if (prior && prior.effect !== 'confirmed_not_applied' && !(repeatApplied && prior.effect === 'confirmed_applied'))
+        throw new Error(`step ${step} is already attempted; reconcile before continuing`);
       const attempt = (prior?.attempt ?? 0) + 1;
       const idempotentId = digest([id, channel, step, attempt, requestDigest]);
       const started = new Date().toISOString();
@@ -328,6 +337,11 @@ export class Store {
     const found = row<{ document: string; expires_at: string }>(this.db, 'SELECT document,expires_at FROM materials WHERE operation_id=?', op.id);
     if (!found || Date.parse(found.expires_at) <= Date.now()) throw new Error('saved upload authorization is missing or expired; manual recovery is required');
     return JSON.parse(found.document) as unknown;
+  }
+
+  hasUsableMaterial(op: OperationRow): boolean {
+    const found = row<{ expires_at: string }>(this.db, 'SELECT expires_at FROM materials WHERE operation_id=?', op.id);
+    return Boolean(found && Date.parse(found.expires_at) > Date.now());
   }
 
   beginToken(scope: string): string | null {
@@ -397,6 +411,25 @@ export class Store {
       this.db.prepare("UPDATE targets SET phase='preflighted',remote_ref=? WHERE batch_id=? AND channel=?")
         .run(remoteRef, op.batch_id, op.channel);
     });
+  }
+
+  confirmNotApplied(id: string, channel: Channel, operationId: string, source: string): void {
+    if (!source.trim() || source.length > 512 || /[\u0000-\u001f\u007f]/.test(source)) throw new Error('核对来源无效');
+    this.tx(() => {
+      const current = row<OperationRow>(this.db, 'SELECT * FROM operations WHERE id=? AND batch_id=? AND channel=?', operationId, id, channel);
+      if (!current || !['intent', 'unknown'].includes(current.effect)) throw new Error('指定的提交步骤已不处于待核对状态');
+      const confirmedAt = new Date().toISOString();
+      this.db.prepare("UPDATE operations SET effect='confirmed_not_applied',completed_at=? WHERE id=?")
+        .run(confirmedAt, operationId);
+      this.db.prepare('INSERT INTO recovery_confirmations(operation_id,source,confirmed_at) VALUES (?,?,?)')
+        .run(operationId, source.trim(), confirmedAt);
+      this.db.prepare("UPDATE targets SET phase='preflighted' WHERE batch_id=? AND channel=? AND phase='unknown'")
+        .run(id, channel);
+    });
+  }
+
+  recoveryConfirmation(operationId: string): RecoveryConfirmation | undefined {
+    return row(this.db, 'SELECT operation_id,source,confirmed_at FROM recovery_confirmations WHERE operation_id=?', operationId);
   }
 
   setSubmitted(id: string, channel: Channel, ref: string): void {

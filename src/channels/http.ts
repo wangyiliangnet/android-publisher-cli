@@ -92,6 +92,28 @@ export class ChannelHTTP {
       throw new ChannelError('endpoint_not_allowed', 'not_sent');
     const body = q.body;
     if (q.method === 'GET' && body) throw new ChannelError('GET_body_rejected', 'not_sent');
+    const startedAt = Date.now();
+    const debug = (outcome: string, status?: number, response?: Record<string, unknown>) => {
+      if (process.env.PUBLISHER_DEBUG_HTTP !== '1') return;
+      const safeCode = (value: unknown): string | number | undefined => {
+        if (typeof value === 'number' && Number.isSafeInteger(value)) return value;
+        if (typeof value === 'string' && /^[A-Za-z0-9_.-]{1,64}$/.test(value)) return value;
+        return undefined;
+      };
+      const data = response?.data && typeof response.data === 'object' && !Array.isArray(response.data)
+        ? response.data as Record<string, unknown> : undefined;
+      const entry = {
+        channel: this.channel, method: q.method, host: endpoint.hostname, path: endpoint.pathname,
+        request_class: q.class, outcome, elapsed_ms: Date.now() - startedAt,
+        ...(status === undefined ? {} : { http_status: status }),
+        ...(response && 'code' in response ? { vendor_code: safeCode(response.code) ?? 'unrecognized' } : {}),
+        ...(response && 'subCode' in response ? { vendor_sub_code: safeCode(response.subCode) ?? 'unrecognized' } : {}),
+        ...(response && 'errno' in response ? { vendor_errno: safeCode(response.errno) ?? 'unrecognized' } : {}),
+        ...(response && typeof response.error === 'string' ? { oauth_error: safeCode(response.error) ?? 'unrecognized' } : {}),
+        ...(data && 'code' in data ? { data_code: safeCode(data.code) ?? 'unrecognized' } : {}),
+      };
+      process.stderr.write(`[PUBLISHER-HTTP-DEBUG] ${JSON.stringify(entry)}\n`);
+    };
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), q.class === 'read' ? 30000 : 90000);
     let response: Response;
@@ -99,32 +121,43 @@ export class ChannelHTTP {
       response = await this.fetcher(endpoint, { method: q.method, ...(q.headers ? { headers: q.headers } : {}),
         body: body ? body as BodyInit : null, redirect: 'manual', signal: controller.signal,
         ...(body instanceof Readable ? { duplex: 'half' as const } : {}) });
-    } catch { throw new ChannelError('network_or_timeout', q.class === 'read' ? 'not_sent' : 'unknown'); }
+    } catch {
+      debug('network_or_timeout');
+      throw new ChannelError('network_or_timeout', q.class === 'read' ? 'not_sent' : 'unknown');
+    }
     finally { clearTimeout(timer); }
     const successful = response.status >= 200 && response.status <= 299;
     // Token rejection bodies can prove that no token was issued. HTTP status alone cannot.
-    if (!successful && !(q.class === 'lifecycle' && [400, 401].includes(response.status)))
+    if (!successful && !(q.class === 'lifecycle' && [400, 401].includes(response.status))) {
+      debug('http_status', response.status);
       throw new ChannelError('http_status', q.class === 'read' ? 'not_sent' : 'unknown');
+    }
     if (q.rawUpload) {
+      debug(response.status === 200 ? 'ok' : 'invalid_upload_response', response.status);
       if (response.status !== 200) throw unknown();
       return {};
     }
     const contentLength = Number(response.headers.get('content-length') ?? 0);
-    if (contentLength > 4 * 1024 * 1024) throw unknown();
+    if (contentLength > 4 * 1024 * 1024) { debug('response_too_large', response.status); throw unknown(); }
     const chunks: Uint8Array[] = []; let size = 0;
-    if (!response.body) throw unknown();
+    if (!response.body) { debug('empty_response', response.status); throw unknown(); }
     for await (const chunk of response.body) {
       size += chunk.byteLength;
-      if (size > 4 * 1024 * 1024) throw unknown();
+      if (size > 4 * 1024 * 1024) { debug('response_too_large', response.status); throw unknown(); }
       chunks.push(chunk);
     }
     let parsed: Record<string, unknown>;
     try { parsed = object(parseStrictJSON(Buffer.concat(chunks).toString('utf8'))); }
-    catch { throw unknown(); }
+    catch { debug('invalid_json', response.status); throw unknown(); }
     if (!successful) {
-      if (tokenRejected(this.channel, parsed)) throw new ChannelError('token_rejected', 'confirmed_rejected');
+      if (tokenRejected(this.channel, parsed)) {
+        debug('token_rejected', response.status, parsed);
+        throw new ChannelError('token_rejected', 'confirmed_rejected');
+      }
+      debug('http_status', response.status, parsed);
       throw new ChannelError('http_status');
     }
+    debug('ok', response.status, parsed);
     return parsed;
   }
 
