@@ -219,14 +219,15 @@ async function runTarget(store: Store, batch: Batch, target: FrozenTarget, adapt
   }
   for (const step of adapter.steps) {
     const previous = store.latestOperation(batch.batch_id, target.channel, step);
-    if (previous?.effect === 'confirmed_applied') continue;
+    const repeatStep = Boolean(previous?.effect === 'confirmed_applied' && adapter.repeatStep?.(step));
+    if (previous?.effect === 'confirmed_applied' && !repeatStep) continue;
     if (previous && ['intent', 'unknown', 'confirmed_rejected'].includes(previous.effect)) throw new Error(`${step}: result is unresolved; run reconcile`);
     if (adapter.waitBeforeStep) await adapter.waitBeforeStep(step);
     const checkpoints = Object.fromEntries(store.operations(batch.batch_id, target.channel)
       .filter(op => op.effect === 'confirmed_applied').map(op => [op.step, op.remote_ref]));
     const requestDigest = digest({ batch: batch.digest, approval: approval.approval_plan,
       preflight: row.preflight_digest, channel: target.channel, step, checkpoints });
-    const operation = store.beginOperation(batch.batch_id, target.channel, step, requestDigest);
+    const operation = store.beginOperation(batch.batch_id, target.channel, step, requestDigest, repeatStep);
     try {
       const receipt = await adapter.execute(step, operation.id);
       if (!receipt.ref || receipt.ref.length > 2048 || /[\r\n\u0000]/.test(receipt.ref)) throw new Error('vendor receipt is missing or invalid');
