@@ -15,6 +15,7 @@ USER_PATH = re.compile(r"/(?:Users|home)/([A-Za-z][A-Za-z0-9_.-]*)/")
 PAGE = re.compile(r"page://page_[0-9a-f]{12,}", re.IGNORECASE)
 BLOCKED_SUFFIXES = {".apk", ".aab", ".p12", ".pfx", ".jks", ".keystore", ".pem", ".key", ".sqlite", ".sqlite3", ".db"}
 SAFE_USERS = {"example", "runner", "USER", "username", "colleague"}
+GITHUB_SYSTEM_IDENTITY = ("GitHub", "noreply@github.com")
 
 
 def reserved_email(domain):
@@ -27,7 +28,7 @@ def valid_author(email):
 
 
 def valid_identity(name, email):
-    return valid_author(email) or (name == "GitHub" and email == "noreply@github.com")
+    return valid_author(email) or (name, email) == GITHUB_SYSTEM_IDENTITY
 
 
 def valid_metadata(author, committer, author_name="", committer_name=""):
@@ -78,6 +79,29 @@ def identity(data, field):
         return "", ""
     match = re.fullmatch(field.encode() + rb" ([^\n]*) <([^<>\n]+)> -?[0-9]+ [+-][0-9]{4}", values[0])
     return tuple(part.decode("utf-8", errors="replace") for part in match.groups()) if match else ("", "")
+
+
+def github_pr_merge(root):
+    if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("GITHUB_EVENT_NAME") != "pull_request":
+        return None
+    ref = re.fullmatch(r"refs/pull/([1-9][0-9]*)/merge", os.environ.get("GITHUB_REF", ""))
+    if ref is None:
+        return None
+    oid, *parents = git_output(root, "rev-list", "--parents", "-n", "1", "HEAD").decode("ascii").split()
+    if oid != os.environ.get("GITHUB_SHA") or len(parents) != 2:
+        return None
+    # actions/checkout stores the temporary merge ref here. If any published
+    # branch or tag also contains this commit, inspect it as ordinary history.
+    checkout_ref = f"refs/remotes/pull/{ref[1]}/merge".encode("ascii")
+    containing_refs = git_output(root, "for-each-ref", "--format=%(refname)", "--contains", oid).splitlines()
+    return oid if containing_refs == [checkout_ref] else None
+
+
+def without_author_email(data):
+    # Use this view only for the privacy check. Gitleaks receives the raw commit.
+    headers, separator, message = data.partition(b"\n\n")
+    headers = re.sub(rb"(?m)^(author [^\n]* <)[^<>\n]+(> -?[0-9]+ [+-][0-9]{4})$", rb"\1\2", headers, count=1)
+    return headers + separator + message
 
 
 def commit_privacy_view(data):
@@ -164,6 +188,7 @@ def metadata_records(root):
     # arbitrary blob/tree refs (whose diagnostic could contain the unsafe ref).
     if not unsupported_refs:
         paths = set()
+        pr_merge = github_pr_merge(root)
         commits = git_output(root, "rev-list", "--all").decode("ascii").splitlines()
         for oid in commits:
             label = f"Git commit {oid}"
@@ -172,11 +197,15 @@ def metadata_records(root):
                 continue
             data = git_output(root, "cat-file", "commit", oid)
             records.append((label, data))
-            privacy_views[label] = commit_privacy_view(data)
             author_name, author_email = identity(data, "author")
             committer_name, committer_email = identity(data, "committer")
-            if not valid_metadata(author_email, committer_email, author_name, committer_name):
-                failures.append((label, "use GitHub noreply or the exact GitHub system identity"))
+            if (oid == pr_merge and (committer_name, committer_email) == GITHUB_SYSTEM_IDENTITY
+                    and METADATA_EMAIL.fullmatch(author_email)):
+                privacy_views[label] = without_author_email(data)
+            else:
+                privacy_views[label] = commit_privacy_view(data)
+                if not valid_metadata(author_email, committer_email, author_name, committer_name):
+                    failures.append((label, "use GitHub noreply or the exact GitHub system identity"))
             entries = git_output(root, "ls-tree", "-r", "-z", "--full-tree", oid).split(b"\0")
             paths.update(entry.split(b"\t", 1)[1] for entry in entries if entry)
         for index, path in enumerate(sorted(paths)):
